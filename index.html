@@ -6,6 +6,7 @@
 <meta name="theme-color" content="#0b0705">
 <meta name="description" content="Akhara — a training-and-fighting game. The bahi writes what the body does.">
 <title>Akhara</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0705'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23e8b26a' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='2.4' fill='%23e8b26a'/%3E%3C/svg%3E">
 <style>
   :root{
     --clay:#b85c33; --gold:#e8b26a; --ink:#0b0705; --paper:#e9dcc4;
@@ -212,7 +213,7 @@ pad.addEventListener('contextmenu', function(e){ e.preventDefault(); });
 
 /* ---------------- input ---------------- */
 var KEYMAP = {
-  'j':'strike', 'k':'grapple', 'l':'block', ' ':'step', 'spacebar':'step',
+  'j':'jab', 'k':'heavy', 'l':'grab', 'h':'guard', ' ':'step', 'spacebar':'step',
   'arrowleft':'left', 'a':'left', 'arrowright':'right', 'd':'right',
   'arrowup':'up', 'w':'up', 'arrowdown':'down', 's':'down',
   'enter':'confirm', 'escape':'confirm',
@@ -231,7 +232,7 @@ window.addEventListener('keydown', function(e){
 window.addEventListener('keyup', function(e){
   var k = (e.key || '').toLowerCase();
   var act = KEYMAP[k];
-  if (act === 'block') doAction('block', 'up');
+  if (act === 'guard') doAction('guard', 'up');
 });
 
 var ptr = { down:false, x:0, y:0, sx:0, sy:0, t:0, moved:0 };
@@ -680,10 +681,13 @@ SCENES.intro = {
     ];
     var fs = clamp(w * 0.026, 11, 15);
     var lh = fs * 1.65;
-    typeLines(lines, G.t, 0.018, y + pad2 + fs, x + pad2, lh, { size: fs, color: 'rgba(240,226,205,0.92)', font: 'Georgia, serif' });
+    typeLines(lines, G.t, 0.011, y + pad2 + fs, x + pad2, lh, { size: fs, color: 'rgba(240,226,205,0.92)', font: 'Georgia, serif' });
   },
   action: function(act){
-    if (act === 'confirm' || act === 'tap' || act === 'step' || act === 'strike') { A.drum(); setScene('hub'); }
+    if (act === 'confirm' || act === 'tap' || act === 'step' || act === 'strike') {
+      if (G.t < 7) { G.t = 9; return; }
+      A.drum(); setScene('hub');
+    }
   }
 };
 
@@ -1142,55 +1146,320 @@ function finishDrill(){
   setScene('result', { title: 'THE BAHI WRITES', lines: lines, next: 'hub' });
 }
 
-/* ---------------- the fight ---------------- */
+/* ---------------- the fight (frame-data model) ---------------- */
 var F = null, PPM = 100;
+
+// All windows in seconds, at 60 ticks/sec. Read: startup, active, recovery.
+var MOVES = {
+  jab:   { start: 0.10, active: 0.06, rec: 0.17, reach: 1.55, dmg: 7,  stam: 6,  push: 0.16, stun: 0.26, block: 0.14, name: 'jab' },
+  heavy: { start: 0.30, active: 0.09, rec: 0.40, reach: 1.80, dmg: 17, stam: 16, push: 0.42, stun: 0.40, block: 0.30, name: 'heavy' },
+  grab:  { start: 0.15, active: 0.08, rec: 0.32, reach: 1.15, dmg: 0,  stam: 12, push: 0.10, stun: 0.30, block: 0.20, name: 'grab' },
+  step:  { start: 0.06, active: 0.10, rec: 0.13, stam: 8, iframeA: 0.04, iframeB: 0.17 }
+};
 
 function mkFighter(isPlayer){
   return {
     x: isPlayer ? -1.15 : 1.15, vx: 0,
-    stamina: 100, maxStamina: 100, balance: 100, stagger: 0,
-    state: 'idle', st: 0, cd: 0,
-    blocking: false, didHit: false,
+    stamina: 100, maxStamina: 100, balance: 100,
+    state: 'idle', t: 0, move: null, didHit: false,
     pose: mkPose(), facing: isPlayer ? 1 : -1,
     scale: L.scale * (isPlayer ? 0.98 : 1.05),
-    flash: 0, downT: 0, isPlayer: !!isPlayer,
-    ai: { think: 0.6, intent: 'approach', windup: 0, counter: false, retreatT: 0 },
-    acts: [], usedSkill: null, band: isPlayer ? 'rgba(184,92,51,0.85)' : 'rgba(232,178,106,0.9)'
+    flash: 0, isPlayer: !!isPlayer,
+    combo: 0, comboT: 0, guardHold: false, guardT: 0,
+    ai: { think: 0.5, intent: 'wait', windup: 0, lastMove: 'jab' },
+    acts: [], thrownBy: null, downT: 0, rockedT: 0, band: isPlayer ? 'rgba(184,92,51,0.85)' : 'rgba(232,178,106,0.9)'
   };
 }
 
 function startFight(){
   var p = mkFighter(true), o = mkFighter(false);
-  var fat = S.fatigue, inj = S.injury;
-  p.maxStamina = clamp(100 - fat * 0.35 - inj * 0.30, 55, 100);
+  p.maxStamina = clamp(100 - S.fatigue * 0.30 - S.injury * 0.28, 55, 100);
   p.stamina = p.maxStamina;
-  o.maxStamina = 100; o.stamina = 100;
   F = {
     p: p, o: o, pinsP: 0, pinsO: 0, phase: 'ready', pt: 0,
-    banner: 'FACE KARIYA', bannerT: 1.6, msg: '', msgT: 0,
+    banner: 'FACE KARIYA', bannerT: 1.7, msg: '', msgT: 0,
     particles: [], hitStop: 0, slow: 0, pinMeter: 0, pinning: false,
-    oThrew: false, rnd: 0, over: false, overT: 0, win: false, shake: 0
+    oThrew: false, over: false, overT: 0, win: false, shake: 0,
+    pinWindow: 0, pinPrompt: false, lastHit: '', lastHitT: 0
   };
   setPad([
-    { act: 'strike', label: 'STRIKE', key: 'J' },
-    { act: 'grapple', label: 'GRAPPLE', key: 'K' },
-    { act: 'block', label: 'BLOCK', key: 'L' },
-    { act: 'step', label: 'STEP', key: 'SPACE' }
+    { act: 'jab', label: 'JAB', key: 'J' },
+    { act: 'heavy', label: 'HEAVY', key: 'K' },
+    { act: 'grab', label: 'GRAB', key: 'L' },
+    { act: 'guard', label: 'GUARD / STEP', key: 'HOLD / TAP' }
   ]);
 }
 
 function dist(){ return Math.abs(F.o.x - F.p.x); }
 function toward(a, b){ return Math.sign(b.x - a.x) || 1; }
-
 function buzz(ms){ try { if (navigator.vibrate && L.portrait) navigator.vibrate(ms); } catch(e){} }
-
 function fx(x, y, n, color, spd){
   for (var i = 0; i < n; i++) {
     var a = rnd(0, TAU), s = rnd(0.3, 1) * (spd || 120);
-    F.particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, life: rnd(0.25, 0.6), max: 0.6, color: color || 'rgba(255,200,130,1)', size: rnd(1.5, 3.5) });
+    F.particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 40, life: rnd(0.25, 0.6), max: 0.6, color: color || 'rgba(255,200,130,1)', size: rnd(1.5, 3.5) });
   }
 }
 
+// stat scaling: what the ledger's numbers actually do
+function mods(f){
+  var m = { dmg: 1, startup: 1, rec: 1, stamRegen: 1, guardCut: 1, balanceTake: 1 };
+  if (f.isPlayer) {
+    m.dmg = 1 + S.str * 0.055 - S.injury * 0.004;
+    m.startup = clamp(1 - S.spd * 0.022 - S.foc * 0.010 + S.injury * 0.0035 + S.fatigue * 0.0018, 0.72, 1.35);
+    m.rec = clamp(1 - S.foc * 0.020 + S.fatigue * 0.0015, 0.80, 1.30);
+    m.stamRegen = 1 + S.sta * 0.05;
+    m.guardCut = 1 + S.bal * 0.02;
+    m.balanceTake = clamp(1 - S.bal * 0.030 + S.injury * 0.004, 0.60, 1.35);
+  } else {
+    m.dmg = 1.05;
+  }
+  return m;
+}
+
+function setState(f, s, move){
+  f.state = s; f.t = 0; f.didHit = false;
+  f.move = move || null;
+}
+
+function canAct(f){
+  return f.state === 'idle' || f.state === 'block';
+}
+
+function startMove(f, key){
+  var mv = MOVES[key];
+  if (!mv) return false;
+  if (f.stamina < mv.stam) return false;
+  f.stamina = Math.max(0, f.stamina - mv.stam);
+  setState(f, key === 'step' ? 'step' : key, mv);
+  if (key === 'step') {
+    f.vx = -3.2 * f.facing;
+  } else {
+    // small forward commitment on every attack: you step in to swing
+    f.vx = 1.1 * f.facing;
+  }
+  return true;
+}
+
+/* ---------------- hit resolution ---------------- */
+function resolveHit(a, d, mv){
+  var m = mods(a);
+  var reach = mv.reach + (a.isPlayer ? 0 : 0.05);
+  if (Math.abs(d.x - a.x) > reach) {
+    if (a.isPlayer) { F.msg = 'whiff — he was not there'; F.msgT = 1.0; }
+    return 'whiff';
+  }
+  // dodge window
+  if (d.state === 'step' && d.t > MOVES.step.iframeA && d.t < MOVES.step.iframeB) {
+    if (a.isPlayer) { F.msg = 'he slips it'; F.msgT = 1.0; } else { F.msg = 'you slip it'; F.msgT = 1.0; }
+    A.whoosh();
+    return 'dodge';
+  }
+  var guard = (d.state === 'block' || d.guardHold);
+  if (guard) {
+    var chip = mv.dmg * 0.18;
+    d.stamina = Math.max(0, d.stamina - mv.stam * 0.9 * m.guardCut);
+    d.balance = clamp(d.balance - chip * 0.5, 0, 100);
+    d.state = 'blockstun'; d.t = 0; d.move = mv;
+    a.stamina = Math.max(0, a.stamina - 2);
+    d.flash = 0.5; A.blocked();
+    F.lastHit = 'BLOCKED'; F.lastHitT = 0.8;
+    if (d.stamina <= 4) {
+      d.state = 'hitstun'; d.t = 0; d.move = mv; d.balance = clamp(d.balance - 12, 0, 100);
+      F.lastHit = 'GUARD BROKEN'; F.lastHitT = 1.2;
+      A.thud(); F.shake = 1.2;
+    }
+    return 'block';
+  }
+  // counter hit: they were in the startup of their own move, or in step recovery
+  var counter = (d.state === 'jab' || d.state === 'heavy' || d.state === 'grab') && d.t < (d.move ? d.move.start : 0.2);
+  var dmg = mv.dmg * m.dmg * (counter ? 1.4 : 1) * (1 + a.combo * 0.10);
+  d.balance = clamp(d.balance - dmg * mods(d).balanceTake, 0, 100);
+  d.stamina = Math.max(0, d.stamina - 4);
+  d.state = 'hitstun'; d.t = 0; d.move = mv; d.stun = counter ? mv.stun * 1.5 : mv.stun;
+  d.flash = 1;
+  a.combo = Math.min(4, a.combo + 1); a.comboT = 1.2;
+  var hx = L.arena.x + L.arena.w / 2 + lerp(a.x, d.x, 0.62) * PPM;
+  fx(hx, L.ground - 105 * L.scale, counter ? 20 : 12, 'rgba(255,205,140,1)', counter ? 200 : 150);
+  A.hit(); F.hitStop = counter ? 0.11 : 0.075; F.shake = counter ? 1.6 : 1; buzz(counter ? 30 : 16);
+  F.lastHit = counter ? 'COUNTER' : 'HIT'; F.lastHitT = 0.9;
+  if (d.balance <= 0) {
+    d.balance = 0;
+    d.state = 'rocked'; d.t = 0;
+    F.lastHit = 'ROCKED'; F.lastHitT = 1.2;
+  }
+  return 'hit';
+}
+
+function tryThrow(a, d){
+  // grab only converts when the body is already off balance
+  if (Math.abs(d.x - a.x) > MOVES.grab.reach + 0.1) return 'whiff';
+  if (d.state === 'step' && d.t > MOVES.step.iframeA && d.t < MOVES.step.iframeB) return 'dodge';
+  if (d.state === 'rocked' || d.balance < 55 || d.state === 'hitstun') {
+    d.state = 'thrown'; d.t = 0; d.vx = 2.4 * Math.sign(d.x - a.x || 1);
+    d.balance = Math.max(0, d.balance - 6);
+    a.combo = Math.min(4, a.combo + 1); a.comboT = 1.2;
+    A.thud(); F.shake = 1.5; F.hitStop = 0.09; buzz(45);
+    fx(L.arena.x + L.arena.w / 2 + d.x * PPM, L.ground - 40 * L.scale, 18, 'rgba(220,180,130,1)', 190);
+    if (!a.isPlayer) { F.oThrew = true; a.threwSkill = 'shoulder throw'; F.msg = 'he throws you — a shoulder throw'; F.msgT = 1.4; }
+    else F.msg = 'you throw him'; F.msgT = 1.0;
+    return 'throw';
+  }
+  // not open: the grab fails and leaves you standing in front of him
+  a.stamina = Math.max(0, a.stamina - 4);
+  A.blocked();
+  if (a.isPlayer) { F.msg = 'too strong — he is still on his feet'; F.msgT = 1.2; }
+  return 'fail';
+}
+
+function updateFighter(f, dt, other){
+  f.t += dt;
+  var m = mods(f);
+  if (f.flash > 0) f.flash = Math.max(0, f.flash - dt * 3);
+
+  // combo decay
+  if (f.comboT > 0) { f.comboT -= dt; if (f.comboT <= 0) f.combo = 0; }
+
+  // stamina / balance
+  if (f.state === 'block') f.stamina = Math.max(0, f.stamina - 9 * dt);
+  else if (f.state === 'idle') f.stamina = Math.min(f.maxStamina, f.stamina + 13 * m.stamRegen * dt);
+  else if (f.state === 'hitstun' || f.state === 'blockstun' || f.state === 'rocked') f.stamina = Math.min(f.maxStamina, f.stamina + 2 * dt);
+  var regen = (f.state === 'idle') ? 6.5 : 0;
+  f.balance = clamp(f.balance + regen * dt, 0, 100);
+
+  f.x += f.vx * dt;
+  f.vx *= (1 - 4.5 * dt);
+
+  var st = f.state;
+  if (st === 'jab' || st === 'heavy' || st === 'grab') {
+    var mv = f.move;
+    var startT = mv.start * (st === 'step' ? 1 : m.startup);
+    var actEnd = startT + mv.active;
+    var recEnd = actEnd + mv.rec * (st === 'step' ? 1 : m.rec);
+    if (!f.didHit && f.t >= startT && f.t <= actEnd) {
+      f.didHit = true;
+      if (st === 'grab') tryThrow(f, other);
+      else resolveHit(f, other, mv);
+    }
+    if (f.t >= recEnd) { setState(f, 'idle'); f.move = null; }
+  } else if (st === 'step') {
+    var sv = MOVES.step;
+    if (f.t >= sv.start + sv.active + sv.rec) setState(f, 'idle');
+  } else if (st === 'hitstun') {
+    if (f.t >= (f.stun || 0.26)) setState(f, 'idle');
+  } else if (st === 'blockstun') {
+    if (f.t >= (f.move ? f.move.block : 0.16)) setState(f, 'idle');
+  } else if (st === 'rocked') {
+    f.rockedT += dt;
+    if (f.t >= 1.0) { setState(f, 'idle'); f.balance = 30; }
+  } else if (st === 'thrown') {
+    if (f.t >= 0.42) { setState(f, 'down'); f.downT = 0; }
+  } else if (st === 'down') {
+    f.downT += dt;
+    if (f.downT > 1.7) { setState(f, 'idle'); f.balance = 40; }
+  } else if (st === 'block') {
+    if (!f.guardHold) setState(f, 'idle');
+  } else if (st === 'idle' && f.guardHold) {
+    setState(f, 'block');
+  }
+
+  // pose targets, phase aware
+  st = f.state;
+  var t = {};
+  var p = 0;
+  if ((st === 'jab' || st === 'heavy' || st === 'grab') && f.move) {
+    var mv2 = f.move;
+    var s0 = mv2.start * m.startup, a1 = s0 + mv2.active, r1 = a1 + mv2.rec * m.rec;
+    if (st === 'jab') {
+      if (f.t < s0) t = { lean: 0.05, hipY: -4, aF1: 0.15, aF2: 1.9, aB1: 0.5, aB2: 1.4, lF1: 0.3, lF2: -0.1, lB1: -0.3, lB2: 0.2 };
+      else if (f.t < a1) t = { lean: 0.36, hipY: -7, aF1: 1.60, aF2: 0.04, aB1: 0.2, aB2: 1.9, lF1: 0.55, lF2: -0.12, lB1: -0.45, lB2: 0.3 };
+      else t = { lean: 0.22, hipY: -5, aF1: 1.2, aF2: 0.7, aB1: 0.35, aB2: 1.7, lF1: 0.4, lF2: -0.1, lB1: -0.35, lB2: 0.25 };
+    } else if (st === 'heavy') {
+      if (f.t < s0) t = { lean: -0.45, hipY: -10, aF1: -1.1, aF2: 0.5, aB1: -1.3, aB2: 0.4, lF1: -0.4, lF2: 0.2, lB1: -0.7, lB2: 0.35, head: -0.15 };
+      else if (f.t < a1) t = { lean: 0.55, hipY: -12, aF1: 2.0, aF2: 0.0, aB1: 0.1, aB2: 1.6, lF1: 0.75, lF2: -0.25, lB1: -0.6, lB2: 0.45, head: 0.1 };
+      else t = { lean: 0.3, hipY: -8, aF1: 1.3, aF2: 0.5, aB1: 0.3, aB2: 1.6, lF1: 0.5, lF2: -0.2, lB1: -0.45, lB2: 0.3 };
+    } else {
+      if (f.t < s0) t = { lean: 0.35, hipY: -10, aF1: 1.0, aF2: 1.0, aB1: 0.9, aB2: 1.1, lF1: 0.45, lF2: -0.15, lB1: -0.4, lB2: 0.3 };
+      else t = { lean: 0.52, hipY: -14, aF1: 1.35, aF2: 0.28, aB1: 1.2, aB2: 0.35, lF1: 0.6, lF2: -0.2, lB1: -0.5, lB2: 0.34 };
+    }
+  } else if (st === 'step') {
+    t = { lean: -0.34, hipY: -12, aF1: 0.3, aF2: 1.2, aB1: 0.1, aB2: 1.4, lF1: 0.75, lF2: -0.35, lB1: -0.65, lB2: 0.4 };
+  } else if (st === 'block' || st === 'blockstun') {
+    t = { lean: -0.04, hipY: -9, aF1: 0.95, aF2: 2.35, aB1: 0.8, aB2: 2.4, lF1: 0.3, lF2: -0.18, lB1: -0.34, lB2: 0.24 };
+  } else if (st === 'hitstun') {
+    t = { lean: -0.5, hipY: -6, aF1: -0.7, aF2: 0.5, aB1: -1.0, aB2: 0.4, lF1: 0.5, lF2: -0.4, lB1: -0.6, lB2: 0.4, head: -0.22 };
+  } else if (st === 'rocked') {
+    t = { lean: -0.62, hipY: -3, aF1: -1.0, aF2: 0.7, aB1: -1.2, aB2: 0.6, lF1: 0.35, lF2: -0.5, lB1: -0.5, lB2: 0.5, head: -0.3 };
+  } else if (st === 'thrown') {
+    t = { rot: -1.25, yOff: -30, lean: 0.2, aF1: -1.2, aF2: 0.4, aB1: -1.4, aB2: 0.4, lF1: 0.9, lF2: -0.6, lB1: 0.4, lB2: -0.8 };
+  } else if (st === 'down') {
+    t = { rot: -1.5, yOff: -12, lean: 0.1, aF1: -1.3, aF2: 0.3, aB1: -1.5, aB2: 0.3, lF1: 0.6, lF2: -0.5, lB1: 0.3, lB2: -0.7 };
+  } else {
+    var bob = Math.sin(G.t * 3.2 + (f.isPlayer ? 0 : 1.7)) * 0.03;
+    t = { rot: 0, yOff: 0, lean: 0.12 + bob, hipY: -2 + bob * 8, aF1: 0.58, aF2: 1.45, aB1: 0.42, aB2: 1.55, lF1: 0.26, lF2: -0.1, lB1: -0.3, lB2: 0.16, head: 0 };
+  }
+  poseTo(f.pose, t, (st === 'idle' || st === 'block') ? 9 : 22, dt);
+}
+
+/* ---------------- AI: reads, spacing, punishes ---------------- */
+function updateAI(o, dt, p){
+  var ai = o.ai;
+  if (!canAct(o) && o.state !== 'block') return;
+  var d = Math.abs(o.x - p.x);
+
+  // what has the player been doing
+  var jab = 0, heavy = 0, grab = 0, guard = 0, n = p.acts.length;
+  for (var i = 0; i < n; i++) {
+    var a = p.acts[i];
+    if (a === 'jab') jab++; else if (a === 'heavy') heavy++; else if (a === 'grab') grab++; else guard++;
+  }
+  var jRate = n ? jab / n : 0, gRate = n ? grab / n : 0, hRate = n ? heavy / n : 0;
+
+  ai.think -= dt;
+  if (o.state === 'block') { o.guardHold = true; }
+  if (ai.think > 0) return;
+  ai.think = rnd(0.16, 0.34);
+
+  // punish a whiffed or blocked attack: he is in recovery, hit him
+  var playerOpen = (p.state === 'jab' || p.state === 'heavy' || p.state === 'grab' || p.state === 'step') &&
+    p.t > (p.move ? (p.move.start + p.move.active) : 0.2);
+  if (playerOpen && d < 2.0) {
+    ai.intent = d < 1.6 ? (Math.random() < 0.35 ? 'heavy' : 'jab') : 'jab';
+    ai.think = 0.02;
+    return;
+  }
+  // he has read your hands
+  if (jRate > 0.45 && d < 1.9 && Math.random() < 0.55) {
+    o.guardHold = true;
+    if (o.state === 'idle') setState(o, 'block');
+    ai.think = rnd(0.2, 0.4);
+    return;
+  }
+  if (gRate > 0.35 && d < 1.4) {
+    o.vx = 2.2 * Math.sign(o.x - p.x || 1);
+    ai.think = rnd(0.18, 0.3);
+    return;
+  }
+  o.guardHold = false;
+  if (o.state === 'block') setState(o, 'idle');
+
+  if (d > 1.85) {
+    o.vx = -2.1 * Math.sign(o.x - p.x || 1);
+    ai.think = 0.1;
+    return;
+  }
+  var r = Math.random();
+  if (p.state === 'rocked' || p.balance < 45) {
+    if (r < 0.6 && d < 1.3) { startMove(o, 'grab'); return; }
+    startMove(o, 'heavy'); return;
+  }
+  if (hRate > 0.4 && r < 0.35) { o.vx = 2.0 * Math.sign(o.x - p.x || 1); return; }
+  if (r < 0.45) startMove(o, 'jab');
+  else if (r < 0.72) startMove(o, 'heavy');
+  else if (r < 0.86) startMove(o, 'grab');
+  else { o.guardHold = true; setState(o, 'block'); }
+}
+
+/* ---------------- scene ---------------- */
 SCENES.fight = {
   enter: function(){ startFight(); },
 
@@ -1200,68 +1469,64 @@ SCENES.fight = {
     F.pt += dt;
     if (F.bannerT > 0) F.bannerT -= dt;
     if (F.msgT > 0) F.msgT -= dt;
-    if (F.hitStop > 0) { F.hitStop -= dt; dt *= 0.15; }
+    if (F.lastHitT > 0) F.lastHitT -= dt;
+    if (F.pinWindow > 0) F.pinWindow -= dt;
+    if (F.hitStop > 0) { F.hitStop -= dt; dt *= 0.12; }
     if (F.slow > 0) { F.slow -= dt; dt *= 0.35; }
     if (F.over) { F.overT += dt; if (F.overT > 1.2) endFight(); return; }
 
-    if (F.phase === 'ready') {
-      if (F.pt > 1.5) { F.phase = 'fight'; }
-      return;
-    }
+    if (F.phase === 'ready') { if (F.pt > 1.7) F.phase = 'fight'; return; }
     if (F.phase === 'reset') {
-      if (F.pt > 1.4) {
+      if (F.pt > 1.5) {
         F.pt = 0; F.phase = 'fight';
         p.x = -1.15; o.x = 1.15; p.vx = o.vx = 0;
-        p.state = o.state = 'idle'; p.balance = Math.min(100, p.balance + 25); o.balance = Math.min(100, o.balance + 25);
-        p.stamina = Math.min(p.maxStamina, p.stamina + 30); o.stamina = Math.min(100, o.stamina + 30);
-        F.pinning = false; F.pinMeter = 0;
+        setState(p, 'idle'); setState(o, 'idle');
+        p.balance = Math.max(p.balance, 55); o.balance = Math.max(o.balance, 55);
+        p.stamina = Math.min(p.maxStamina, p.stamina + 35); o.stamina = Math.min(100, o.stamina + 35);
+        F.pinning = false; F.pinMeter = 0; F.pinWindow = 0; F.pinPrompt = false;
+        p.guardHold = false; o.guardHold = false;
       }
       return;
     }
 
+    if (p.guardT > 0) p.guardT += dt;
     updateFighter(p, dt, o);
     updateFighter(o, dt, p);
     updateAI(o, dt, p);
 
-    // separation
     var d = F.o.x - F.p.x;
-    if (Math.abs(d) < 0.88) {
-      var push = (0.88 - Math.abs(d)) * 0.5 * Math.sign(d || 1);
+    if (Math.abs(d) < 0.80) {
+      var push = (0.80 - Math.abs(d)) * 0.5 * Math.sign(d || 1);
       p.x -= push * 0.5; o.x += push * 0.5;
     }
     p.x = clamp(p.x, -2.9, 2.9); o.x = clamp(o.x, -2.9, 2.9);
 
-    // pin attempt on player
+    // pin window: he is down, you have a moment to take it
+    if (o.state === 'down') {
+      if (!F.pinPrompt && o.downT < 1.2 && p.state !== 'down') { F.pinPrompt = true; }
+      if (F.pinPrompt && p.state === 'grab' && p.t >= p.move.start && p.didHit && Math.abs(o.x - p.x) < 1.35) {
+        // handled inside tryThrow path
+      }
+      if (o.downT > 1.7) F.pinPrompt = false;
+    } else F.pinPrompt = false;
+
+    // being pinned
     if (p.state === 'down' && o.state !== 'down') {
       if (!F.pinning) { F.pinning = true; F.pinMeter = 0; A.thud(); }
-      F.pinMeter += dt * 0.42;
-      o.x = lerp(o.x, p.x + 0.45 * toward(o, p), clamp(dt * 4, 0, 1));
+      F.pinMeter += dt * 0.80;
+      o.x = lerp(o.x, p.x + 0.5 * toward(o, p), clamp(dt * 4, 0, 1));
       if (F.pinMeter >= 1) {
-        F.pinsO++;
-        F.pinning = false; F.pinMeter = 0;
-        A.bell();
+        F.pinsO++; F.pinning = false; F.pinMeter = 0; A.bell(); buzz(90);
         if (F.pinsO >= 3) { F.over = true; F.win = false; F.overT = 0; }
-        else { F.phase = 'reset'; F.pt = 0; F.banner = 'KARIYA PINS YOU  ' + F.pinsO + ' / 3'; F.bannerT = 1.6; S.fear = Math.min(100, S.fear + 6); }
+        else { F.phase = 'reset'; F.pt = 0; F.banner = 'KARIYA PINS YOU  ' + F.pinsO + ' / 3'; F.bannerT = 1.7; S.fear = Math.min(100, S.fear + 6); }
       }
-    } else if (F.pinning && p.state !== 'down') {
-      F.pinning = false; F.pinMeter = 0;
-    }
+    } else if (F.pinning && p.state !== 'down') { F.pinning = false; F.pinMeter = 0; }
 
-    // opponent down + pin window
-    if (o.state === 'down') {
-      o.downT += dt;
-      if (o.downT > 1.7) { o.state = 'idle'; o.downT = 0; o.balance = 55; }
-    }
-
-    // particles
     for (var i = F.particles.length - 1; i >= 0; i--) {
       var q = F.particles[i];
-      q.x += q.vx * dt; q.y += q.vy * dt;
-      q.vy += 420 * dt; q.vx *= 0.96;
-      q.life -= dt;
+      q.x += q.vx * dt; q.y += q.vy * dt; q.vy += 420 * dt; q.vx *= 0.96; q.life -= dt;
       if (q.life <= 0) F.particles.splice(i, 1);
     }
-
     p.flash = Math.max(0, p.flash - dt * 3);
     o.flash = Math.max(0, o.flash - dt * 3);
     F.shake = Math.max(0, F.shake - dt * 4);
@@ -1279,20 +1544,14 @@ SCENES.fight = {
 
     var p = F.p, o = F.o;
     var px = cx + p.x * PPM, ox = cx + o.x * PPM;
-
-    // dust at feet
     drawDust(px, L.ground, 3, 26);
     drawDust(ox, L.ground, 3, 26);
 
-    // opponent
     o.facing = p.x < o.x ? -1 : 1;
     p.facing = o.x < p.x ? -1 : 1;
-    drawFighter({ x: ox, groundY: L.ground, facing: o.facing, scale: o.scale, pose: o.pose,
-      color: '#080503', band: 'rgba(232,178,106,0.9)' }, G.t);
-    drawFighter({ x: px, groundY: L.ground, facing: p.facing, scale: p.scale, pose: p.pose,
-      color: '#080503', band: 'rgba(184,92,51,0.9)' }, G.t);
+    drawFighter({ x: ox, groundY: L.ground, facing: o.facing, scale: o.scale, pose: o.pose, color: '#080503', band: 'rgba(232,178,106,0.9)' }, G.t);
+    drawFighter({ x: px, groundY: L.ground, facing: p.facing, scale: p.scale, pose: p.pose, color: '#080503', band: 'rgba(184,92,51,0.9)' }, G.t);
 
-    // particles
     for (var i = 0; i < F.particles.length; i++) {
       var q = F.particles[i];
       ctx.globalAlpha = clamp(q.life / q.max, 0, 1);
@@ -1302,13 +1561,21 @@ SCENES.fight = {
     ctx.globalAlpha = 1;
     ctx.restore();
 
-    // telegraph above opponent
-    if (o.ai.intent === 'strike' && o.ai.windup > 0) {
-      var c = clamp(1 - o.ai.windup / 0.5, 0, 1);
-      text('!', ox, L.ground - 150 * o.scale, { size: 30 * o.scale, color: 'rgba(255,' + Math.round(200 - 100 * c) + ',110,' + (0.5 + 0.5 * c) + ')', align: 'center', font: 'Georgia, serif', weight: '700' });
-    }
-    if (o.ai.intent === 'grapple' && o.ai.windup > 0) {
-      text('⌄', ox, L.ground - 150 * o.scale, { size: 34 * o.scale, color: 'rgba(200,150,255,0.8)', align: 'center', font: 'Georgia, serif' });
+    // telegraph: his startup is the read
+    if ((o.state === 'heavy' || o.state === 'jab' || o.state === 'grab')) {
+      var mv = o.move, s0 = mv.start;
+      if (o.t < s0) {
+        var prog = o.t / s0;
+        var col = o.state === 'heavy' ? '255,120,80' : (o.state === 'grab' ? '200,150,255' : '255,200,120');
+        ctx.save();
+        ctx.globalAlpha = 0.35 + 0.45 * prog;
+        ctx.strokeStyle = 'rgba(' + col + ',0.9)';
+        ctx.lineWidth = 2 + 3 * prog;
+        ctx.beginPath();
+        ctx.arc(ox, L.ground - 90 * o.scale, (34 + 26 * prog) * o.scale, -Math.PI * 0.9, -Math.PI * 0.1);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     this.drawHud(a, cx);
@@ -1316,46 +1583,40 @@ SCENES.fight = {
 
   drawHud: function(a, cx){
     var p = F.p, o = F.o;
-    var w = Math.min(a.w * 0.34, 260), h = 9;
+    var w = Math.min(a.w * 0.34, 260);
     var top = a.y + Math.min(46, a.h * 0.09);
-    // player
     statBar(a.x + a.w * 0.06, top, w, 'YOU', p.balance, 100, '#b85c33', true);
     statBar(a.x + a.w * 0.06, top + 24, w, 'breath', p.stamina, p.maxStamina, '#8f5a3a', true);
-    // opponent
     statBar(a.x + a.w * 0.94 - w, top, w, 'KARIYA', o.balance, 100, '#a8703a', true);
     statBar(a.x + a.w * 0.94 - w, top + 24, w, 'breath', o.stamina, o.maxStamina, '#8f5a3a', true);
 
-    // pins
-    var fs = clamp(a.w * 0.02, 9, 13);
     for (var i = 0; i < 3; i++) {
-      var filledP = i < F.pinsP, filledO = i < F.pinsO;
-      ctx.fillStyle = filledP ? 'rgba(232,178,106,0.95)' : 'rgba(232,178,106,0.18)';
+      ctx.fillStyle = i < F.pinsP ? 'rgba(232,178,106,0.95)' : 'rgba(232,178,106,0.18)';
       ctx.beginPath(); ctx.arc(a.x + a.w * 0.06 + i * 16, top + 58, 4.5, 0, TAU); ctx.fill();
-      ctx.fillStyle = filledO ? 'rgba(224,110,80,0.95)' : 'rgba(224,110,80,0.18)';
+      ctx.fillStyle = i < F.pinsO ? 'rgba(224,110,80,0.95)' : 'rgba(224,110,80,0.18)';
       ctx.beginPath(); ctx.arc(a.x + a.w * 0.94 - i * 16, top + 58, 4.5, 0, TAU); ctx.fill();
     }
-    text('pins', a.x + a.w * 0.06 + 56, top + 62, { size: fs, color: 'rgba(232,196,150,0.5)', font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
-    text('pins', a.x + a.w * 0.94 - 56, top + 62, { size: fs, color: 'rgba(232,196,150,0.5)', align: 'right', font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
+    text('pins', a.x + a.w * 0.06 + 56, top + 62, { size: clamp(a.w * 0.02, 9, 13), color: 'rgba(232,196,150,0.5)', font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
+    text('pins', a.x + a.w * 0.94 - 56, top + 62, { size: clamp(a.w * 0.02, 9, 13), color: 'rgba(232,196,150,0.5)', align: 'right', font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
 
-    // banner
+    // combo / pressure
+    if (p.combo > 1) {
+      text(p.combo + ' HIT', a.x + a.w * 0.06, top + 84, { size: clamp(a.w * 0.03, 11, 16), color: 'rgba(255,206,140,0.9)', font: 'ui-sans-serif,system-ui,sans-serif', weight: '700', spacing: 2 });
+    }
+    if (F.lastHitT > 0) {
+      text(F.lastHit, cx, a.y + a.h * 0.22, { size: Math.min(a.w * 0.045, 22), align: 'center', color: 'rgba(246,230,203,' + clamp(F.lastHitT, 0, 1) + ')', font: 'Georgia, serif', spacing: 4 });
+    }
     if (F.bannerT > 0) {
       var al = clamp(F.bannerT / 0.5, 0, 1);
-      text(F.banner, cx, a.y + a.h * 0.42, { size: Math.min(a.w * 0.062, 30), align: 'center', color: 'rgba(246,230,203,' + al + ')', font: 'Georgia, serif', spacing: 5 });
+      text(F.banner, cx, a.y + a.h * 0.40, { size: Math.min(a.w * 0.062, 30), align: 'center', color: 'rgba(246,230,203,' + al + ')', font: 'Georgia, serif', spacing: 5 });
     }
-
     if (F.phase === 'ready') {
-      text('strike  J      grapple  K      block  L      step  space', cx, a.y + a.h * 0.58, {
-        size: Math.min(a.w * 0.030, 14), align: 'center', color: 'rgba(232,196,150,0.55)',
-        font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
-      text('pin him three times', cx, a.y + a.h * 0.65, {
-        size: Math.min(a.w * 0.030, 14), align: 'center', color: 'rgba(232,196,150,0.35)',
-        font: 'Georgia, serif', italic: true });
+      text('jab  J    heavy  K    grab  L    guard  H / hold', cx, a.y + a.h * 0.56, { size: Math.min(a.w * 0.028, 13), align: 'center', color: 'rgba(232,196,150,0.55)', font: 'ui-sans-serif,system-ui,sans-serif', spacing: 1 });
+      text('tap guard to step back. pin him three times.', cx, a.y + a.h * 0.63, { size: Math.min(a.w * 0.028, 13), align: 'center', color: 'rgba(232,196,150,0.35)', font: 'Georgia, serif', italic: true });
     }
-
-    // prompts
-    if (o.state === 'down' && o.downT < 1.9) {
-      var pulse = 0.6 + 0.4 * Math.sin(G.t * 12);
-      text('GRAPPLE — PIN HIM', cx, a.y + a.h * 0.30, { size: Math.min(a.w * 0.05, 24), align: 'center', color: 'rgba(255,206,140,' + pulse + ')', font: 'ui-sans-serif,system-ui,sans-serif', weight: '700', spacing: 3 });
+    if (F.pinPrompt) {
+      var pulse = 0.55 + 0.45 * Math.sin(G.t * 12);
+      text('GRAB — PIN HIM', cx, a.y + a.h * 0.30, { size: Math.min(a.w * 0.05, 24), align: 'center', color: 'rgba(255,206,140,' + pulse + ')', font: 'ui-sans-serif,system-ui,sans-serif', weight: '700', spacing: 3 });
     }
     if (F.pinning) {
       var mw = Math.min(a.w * 0.5, 300), mx = cx - mw / 2, my = a.y + a.h * 0.34;
@@ -1364,7 +1625,7 @@ SCENES.fight = {
       text('TAP ANYTHING — GET UP', cx, my - 12, { size: Math.min(a.w * 0.042, 20), align: 'center', color: 'rgba(255,190,150,0.95)', font: 'ui-sans-serif,system-ui,sans-serif', weight: '700', spacing: 2 });
     }
     if (F.msgT > 0) {
-      text(F.msg, cx, a.y + a.h * 0.20, { size: Math.min(a.w * 0.04, 18), align: 'center', color: 'rgba(240,226,205,' + clamp(F.msgT, 0, 1) + ')', font: 'Georgia, serif', italic: true });
+      text(F.msg, cx, a.y + a.h * 0.15, { size: Math.min(a.w * 0.036, 16), align: 'center', color: 'rgba(240,226,205,' + clamp(F.msgT, 0, 1) * 0.9 + ')', font: 'Georgia, serif', italic: true });
     }
   },
 
@@ -1372,190 +1633,44 @@ SCENES.fight = {
     if (!F || F.over) return;
     var p = F.p, o = F.o;
 
-    // mash out of a pin
     if (F.pinning && p.state === 'down') {
-      if (type === 'down') {
-        F.pinMeter = Math.max(0, F.pinMeter - 0.075);
-        A.thud();
-      }
+      if (type === 'down') { F.pinMeter = Math.max(0, F.pinMeter - 0.08); A.thud(); }
       return;
     }
-    if (act === 'block') {
-      if (type === 'up') { p.blocking = false; return; }
-      if (p.state === 'idle' || p.state === 'block') { p.blocking = true; p.state = 'block'; }
+    if (F.phase !== 'fight') {
+      if (type === 'down' && (act === 'jab' || act === 'heavy' || act === 'grab' || act === 'guard')) { /* still buffer nothing */ }
+      return;
+    }
+
+    // guard: hold to block, tap to step
+    if (act === 'guard') {
+      if (type === 'up') {
+        p.guardHold = false;
+        if (p.guardT > 0 && p.guardT < 0.18 && canAct(p)) startMove(p, 'step');
+        p.guardT = 0;
+        return;
+      }
+      p.guardT = 0.0001;
+      p.guardHold = true;
+      if (p.state === 'idle') setState(p, 'block');
       return;
     }
     if (type !== 'down') return;
-    if (F.phase !== 'fight') return;
+    if (act !== 'jab' && act !== 'heavy' && act !== 'grab') return;
 
-    if (act === 'strike' || act === 'step' || act === 'grapple') {
-      p.acts.push(act);
-      if (p.acts.length > 8) p.acts.shift();
-    }
+    if (!canAct(p)) return;
+    p.acts.push(act);
+    if (p.acts.length > 8) p.acts.shift();
+    p.guardHold = false;
+    if (p.state === 'block') setState(p, 'idle');
 
-    if (act === 'strike') {
-      if (p.cd > 0 || p.stamina < 8) return;
-      if (p.state === 'strike' || p.state === 'grapple' || p.state === 'step' || p.state === 'down' || p.state === 'thrown') return;
-      p.state = 'strike'; p.st = 0; p.didHit = false; p.cd = 0.40;
-      p.stamina = Math.max(0, p.stamina - 8); p.blocking = false;
-      if (dist() > 1.5) p.vx = 3.4 * toward(p, o);
-      A.whoosh();
-    } else if (act === 'grapple') {
-      if (p.cd > 0 || p.stamina < 11) return;
-      if (p.state === 'strike' || p.state === 'grapple' || p.state === 'step' || p.state === 'down' || p.state === 'thrown') return;
-      p.state = 'grapple'; p.st = 0; p.didHit = false; p.cd = 0.55;
-      p.stamina = Math.max(0, p.stamina - 12); p.blocking = false;
-      if (dist() > 1.2) p.vx = 3.8 * toward(p, o);
-      A.whoosh();
-    } else if (act === 'step') {
-      if (p.cd > 0 || p.stamina < 7) return;
-      if (p.state === 'down' || p.state === 'thrown') return;
-      p.state = 'step'; p.st = 0; p.cd = 0.45; p.stamina = Math.max(0, p.stamina - 7);
-      p.vx = -2.6 * p.facing;
-      p.blocking = false;
-      A.slide();
+    if (act === 'grab' && o.state === 'down') { doPin(p, o); return; }
+    if (!startMove(p, act)) {
+      if (p.stamina < MOVES[act].stam) { F.msg = 'no breath left'; F.msgT = 0.9; }
+      return;
     }
   }
 };
-
-function setState(f, s){ f.state = s; f.st = 0; }
-
-function updateFighter(f, dt, other){
-  f.st += dt;
-  if (f.cd > 0) f.cd -= dt;
-  if (f.flash > 0) f.flash = Math.max(0, f.flash - dt * 3);
-
-  // stamina
-  if (f.blocking) f.stamina = Math.max(0, f.stamina - 11 * dt);
-  else if (f.state === 'idle') f.stamina = Math.min(f.maxStamina, f.stamina + (f.isPlayer ? 13 : 8) * dt);
-  else f.stamina = Math.min(f.maxStamina, f.stamina + 1.5 * dt);
-
-  // balance regen
-  var regen = 5.0;
-  if (f.state === 'down') regen = 0;
-  if (f.isPlayer) regen *= (1 + S.bal * 0.02);
-  f.balance = clamp(f.balance + regen * dt, 0, 100);
-  f.stagger = Math.max(0, f.stagger - dt * 18);
-
-  // movement
-  f.x += f.vx * dt;
-  f.vx *= (1 - 3.2 * dt);
-
-  // state transitions
-  if (f.state === 'strike') {
-    if (!f.didHit && f.st > 0.11) { f.didHit = true; tryStrike(f, other); }
-    if (f.st > 0.40) setState(f, 'idle');
-  } else if (f.state === 'grapple') {
-    if (!f.didHit && f.st > 0.14) { f.didHit = true; tryGrapple(f, other); }
-    if (f.st > 0.55) setState(f, 'idle');
-  } else if (f.state === 'step') {
-    if (f.st > 0.32) setState(f, 'idle');
-  } else if (f.state === 'stagger') {
-    if (f.st > 0.65) setState(f, 'idle');
-  } else if (f.state === 'thrown') {
-    if (f.st > 0.45) { setState(f, 'down'); f.downT = 0; }
-  } else if (f.state === 'block') {
-    if (!f.blocking) setState(f, 'idle');
-  } else if (f.state === 'idle' && f.blocking) {
-    setState(f, 'block');
-  }
-
-  // pose targets
-  var t = {};
-  var st = f.state;
-  if (st === 'strike') {
-    t = { lean: 0.38, hipY: -7, aF1: 1.62, aF2: 0.03, aB1: 0.2, aB2: 1.9, lF1: 0.55, lF2: -0.12, lB1: -0.45, lB2: 0.3, head: 0.05 };
-  } else if (st === 'grapple') {
-    t = { lean: 0.5, hipY: -14, aF1: 1.35, aF2: 0.28, aB1: 1.2, aB2: 0.35, lF1: 0.6, lF2: -0.2, lB1: -0.5, lB2: 0.34 };
-  } else if (st === 'block') {
-    t = { lean: -0.02, hipY: -8, aF1: 0.95, aF2: 2.35, aB1: 0.8, aB2: 2.4, lF1: 0.3, lF2: -0.18, lB1: -0.34, lB2: 0.24 };
-  } else if (st === 'step') {
-    t = { lean: -0.34, hipY: -12, aF1: 0.3, aF2: 1.2, aB1: 0.1, aB2: 1.4, lF1: 0.75, lF2: -0.35, lB1: -0.65, lB2: 0.4 };
-  } else if (st === 'stagger') {
-    t = { lean: -0.5, hipY: -6, aF1: -0.7, aF2: 0.5, aB1: -1.0, aB2: 0.4, lF1: 0.5, lF2: -0.4, lB1: -0.6, lB2: 0.4, head: -0.2 };
-  } else if (st === 'thrown') {
-    t = { rot: -1.25, yOff: -30, lean: 0.2, aF1: -1.2, aF2: 0.4, aB1: -1.4, aB2: 0.4, lF1: 0.9, lF2: -0.6, lB1: 0.4, lB2: -0.8 };
-  } else if (st === 'down') {
-    t = { rot: -1.5, yOff: -12, lean: 0.1, aF1: -1.3, aF2: 0.3, aB1: -1.5, aB2: 0.3, lF1: 0.6, lF2: -0.5, lB1: 0.3, lB2: -0.7 };
-  } else {
-    var bob = Math.sin(G.t * 3.2 + (f.isPlayer ? 0 : 1.7)) * 0.03;
-    t = { rot: 0, yOff: 0, lean: 0.12 + bob, hipY: -2 + bob * 8, aF1: 0.58, aF2: 1.45, aB1: 0.42, aB2: 1.55, lF1: 0.26, lF2: -0.1, lB1: -0.3, lB2: 0.16, head: 0 };
-  }
-  poseTo(f.pose, t, st === 'idle' ? 8 : 18, dt);
-}
-
-function tryStrike(a, d){
-  var reach = 1.62;
-  if (Math.abs(d.x - a.x) > reach) return;
-  var power = 1;
-  if (a.isPlayer) power = 1 + S.str * 0.05 - S.injury * 0.0035;
-  else power = 1.35;
-
-  if (d.state === 'step' && d.st < 0.3) {
-    if (a.isPlayer) { F.msg = 'he read your step'; F.msgT = 1.1; }
-    return;
-  }
-  if (d.blocking && (d.state === 'block' || d.state === 'idle')) {
-    d.stamina = Math.max(0, d.stamina - 12 * power);
-    d.balance = clamp(d.balance - 3, 0, 100);
-    a.balance = clamp(a.balance - 6, 0, 100);
-    a.stamina = Math.max(0, a.stamina - 4);
-    d.flash = 0.6;
-    A.blocked();
-    fx(lerp(a.x, d.x, 0.6) * PPM + L.arena.x + L.arena.w / 2, L.ground - 100 * L.scale, 6, 'rgba(255,230,180,1)', 90);
-    if (!a.isPlayer) F.msg = 'blocked';
-    F.msgT = 0.9;
-    if (!a.isPlayer) { a.ai.think = 0.02; a.ai.intent = 'strike'; a.ai.windup = 0.3; }
-    if (a.isPlayer) { /* opponent counters after a block if it has read you */ }
-    return;
-  }
-  // clean hit
-  var dmg = 14 * power;
-  d.balance = clamp(d.balance - dmg, 0, 100);
-  d.stagger += 26;
-  d.stamina = Math.max(0, d.stamina - 5);
-  d.flash = 1;
-  a.stamina = Math.max(0, a.stamina - 3);
-  A.hit(); F.hitStop = 0.07; F.shake = 1; buzz(18);
-  var hx = L.arena.x + L.arena.w / 2 + lerp(a.x, d.x, 0.62) * PPM;
-  fx(hx, L.ground - 105 * L.scale, 14, 'rgba(255,205,140,1)', 160);
-  if (!a.isPlayer) { F.msg = 'he lands one'; F.msgT = 1.0; }
-  if (d.balance <= 0 && d.state !== 'down') {
-    setState(d, 'stagger'); d.balance = 0;
-  } else if (d.stagger >= 55 && d.state !== 'down') {
-    setState(d, 'stagger');
-  }
-}
-
-function tryGrapple(a, d){
-  if (Math.abs(d.x - a.x) > 1.35) return;
-  if (d.state === 'down') { doPin(a, d); return; }
-  var open = d.balance < 52 || d.state === 'stagger' || d.state === 'down';
-  if (d.state === 'step' && d.st < 0.3) return;
-  if (!open) {
-    // struggle, both lose balance a little
-    a.stamina = Math.max(0, a.stamina - 6);
-    d.stamina = Math.max(0, d.stamina - 6);
-    a.balance = clamp(a.balance - 5, 0, 100);
-    A.blocked();
-    if (a.isPlayer) { F.msg = 'too strong — he is still on his feet'; F.msgT = 1.2; }
-    return;
-  }
-  // throw
-  d.state = 'thrown'; d.st = 0; d.balance = 0;
-  d.x += 0.4 * Math.sign(d.x - a.x || 1);
-  A.thud(); F.shake = 1.4; F.hitStop = 0.09; buzz(40);
-  fx(L.arena.x + L.arena.w / 2 + d.x * PPM, L.ground - 40 * L.scale, 18, 'rgba(220,180,130,1)', 190);
-  if (!a.isPlayer) {
-    F.oThrew = true;
-    a.usedSkill = 'shoulder throw';
-    F.msg = 'he throws you — a shoulder throw';
-    F.msgT = 1.4;
-  } else {
-    F.msg = 'you throw him';
-    F.msgT = 1.0;
-  }
-}
 
 function doPin(a, d){
   if (a.isPlayer) {
@@ -1563,85 +1678,10 @@ function doPin(a, d){
     A.bell(); F.shake = 1.6; F.hitStop = 0.1; buzz(90);
     fx(L.arena.x + L.arena.w / 2 + d.x * PPM, L.ground - 20 * L.scale, 22, 'rgba(255,210,150,1)', 200);
     F.banner = F.pinsP >= 3 ? 'THREE PINS' : 'PINNED  ' + F.pinsP + ' / 3';
-    F.bannerT = 1.5;
+    F.bannerT = 1.6;
     if (F.pinsP >= 3) { F.over = true; F.win = true; F.overT = 0; return; }
     F.phase = 'reset'; F.pt = 0;
   }
-}
-
-function updateAI(o, dt, p){
-  if (o.state === 'down' || o.state === 'thrown') return;
-  var d = Math.abs(o.x - p.x);
-  var ai = o.ai;
-
-  // read the player's habits
-  var strikes = 0, grapples = 0, blocks = 0, n = p.acts.length;
-  for (var i = 0; i < n; i++) {
-    if (p.acts[i] === 'strike') strikes++;
-    else if (p.acts[i] === 'grapple') grapples++;
-    else blocks++;
-  }
-  var sRate = n ? strikes / n : 0, gRate = n ? grapples / n : 0;
-
-  if (ai.windup > 0) {
-    ai.windup -= dt;
-    if (ai.windup <= 0) {
-      if (ai.intent === 'strike') {
-        setState(o, 'strike'); o.didHit = false;
-        A.whoosh();
-      } else if (ai.intent === 'grapple') {
-        setState(o, 'grapple'); o.didHit = false;
-        A.whoosh();
-      }
-      ai.think = 0.3;
-    }
-    return;
-  }
-
-  ai.think -= dt;
-  if (o.state === 'strike' || o.state === 'grapple' || o.state === 'stagger') return;
-
-  if (ai.think <= 0) {
-    ai.think = rnd(0.2, 0.48);
-    var r = Math.random();
-    if (d > 1.9) {
-      ai.intent = 'approach';
-      ai.think = 0.12;
-    } else if (sRate > 0.45 && r < 0.45) {
-      ai.intent = 'block';           // he has read your hands
-      o.blocking = true;
-      setState(o, 'block');
-      ai.think = rnd(0.35, 0.7);
-    } else if (gRate > 0.3 && r < 0.4) {
-      ai.intent = 'retreat';
-      o.vx = 2.2 * Math.sign(o.x - p.x || 1);
-      ai.think = rnd(0.3, 0.5);
-    } else if (r < 0.42) {
-      ai.intent = 'strike';
-      ai.windup = clamp(0.5 - S.foc * 0.012 + S.fear * 0.002, 0.24, 0.5);
-      o.blocking = false;
-    } else if (r < 0.62) {
-      ai.intent = 'grapple';
-      ai.windup = 0.4;
-      o.blocking = false;
-    } else if (r < 0.8) {
-      ai.intent = 'approach';
-      o.blocking = false;
-    } else {
-      ai.intent = 'wait';
-      o.blocking = Math.random() < 0.5;
-      if (o.blocking) setState(o, 'block');
-    }
-  }
-
-  if (ai.intent === 'approach' && d > 1.25) {
-    o.x -= 2.0 * dt * Math.sign(o.x - p.x || 1);
-  } else if (ai.intent === 'retreat') {
-    o.x += 1.6 * dt * Math.sign(o.x - p.x || 1);
-  } else if (ai.intent === 'wait') {
-    if (o.blocking && o.state === 'idle') setState(o, 'block');
-  }
-  if (ai.intent !== 'wait' && ai.intent !== 'block') o.blocking = false;
 }
 
 function endFight(){
